@@ -1,0 +1,491 @@
+# Yami AI/ML Layer — Full Specification
+
+
+## Overview
+
+The AI layer in Yami is a **separate Python/FastAPI microservice** that runs independently from the main Node.js backend. The Node backend calls it over HTTP when it needs an AI-powered result. The AI service does its computation and returns a clean JSON response. That's the entire relationship.
+
+```
+Node.js Backend  ──── HTTP Request ────►  Python AI Microservice
+                 ◄─── JSON Response ────
+```
+
+This separation matters because:
+- AI/ML code lives in Python, which has the best libraries for this work
+- If the AI service goes down, the core app keeps running
+- We can update, retrain, or swap out AI features without touching the main backend
+- We can scale the AI service independently if it gets slow under load
+
+---
+
+## The 5 AI Features
+
+| Feature | What It Does | Who Uses It |
+|---|---|---|
+| Repayment Prediction | Scores how likely a borrower is to repay on time | Lenders, before making an offer |
+| AI Loan Builder | Turns plain language into a structured loan request | Borrowers, when creating a request |
+| Negotiation Copilot | Gives real-time advice during offer negotiation | Both parties, during chat |
+| AI Credit Report | Generates a full financial reliability report | Students (on demand), lenders (via share link) |
+| Fraud Detection Engine | Flags suspicious behavior patterns for admin review | Runs silently in the background |
+
+---
+
+## Feature 1 — Repayment Prediction
+
+### What it does in plain English
+When a lender is looking at a borrower's loan request, they see a percentage score like **"82% likely to repay on time."** This score tells the lender how risky the loan is before they commit their money. The higher the score, the more reliable the borrower's history suggests they are.
+
+### Where it appears in the product
+- On every borrow request card in the lender marketplace
+- On the loan detail page at the time the agreement is being created (stored permanently as part of the agreement record)
+
+### Input — what we send to the AI service
+```json
+{
+  "trust_score": 74,
+  "score_trend": "rising",
+  "total_completed_loans": 5,
+  "on_time_repayment_rate": 0.80,
+  "average_days_late": 1.2,
+  "requested_amount": 15000,
+  "band_limit": 50000,
+  "loan_duration_days": 14
+}
+```
+
+### Output — what the AI service returns
+```json
+{
+  "probability": 0.82,
+  "confidence": "medium",
+  "label": "82% likely to repay on time",
+  "signal": "positive"
+}
+```
+
+### How the score is calculated
+The model looks at a combination of factors and weights them:
+
+| Factor | What it measures | Weight |
+|---|---|---|
+| Trust score | Overall platform reputation | High |
+| Score trend | Is the score going up or down recently? | Medium |
+| On-time repayment rate | % of past loans repaid on or before due date | High |
+| Average days late | When they were late, how late were they? | Medium |
+| Amount vs band limit | Are they borrowing close to their maximum? | Low |
+| Total loan history | How much data do we have on this person? | Affects confidence level |
+
+**Confidence levels:**
+- `"high"` — user has 5+ completed loans. Lots of data to work with.
+- `"medium"` — user has 2–4 completed loans. Reasonable estimate.
+- `"low"` — user has 0–1 completed loans. Score is an early estimate, not a strong signal.
+
+**Important:** New users always get a `"low"` confidence label so lenders know the score is not backed by much history yet. The probability is still shown — it is just flagged as an early estimate.
+
+### What feeds this model over time
+Every completed loan on the platform becomes a data point. Once we have enough volume (target: 500+ completed loans), we retrain the model on actual outcomes — what the prediction was vs. what actually happened — to improve accuracy continuously.
+
+---
+
+## Feature 2 — AI Loan Builder
+
+### What it does in plain English
+Instead of forcing a borrower to fill out a form with specific fields, the AI Loan Builder lets them just type what they need in plain English. The AI reads it, figures out the amount, duration, and purpose, and turns it into a clean structured loan request. The borrower reviews it and can edit anything before publishing.
+
+**Example:**
+- Borrower types: *"I need like 8k to cover transport and feeding till end of month, that's about 3 weeks away"*
+- AI returns a structured request: Amount ₦8,000 / Duration 21 days / Purpose "Transport and feeding expenses"
+
+### Where it appears in the product
+- On the "Create Borrow Request" page, as an optional input mode alongside the standard form
+
+### Input — what we send to the AI service
+```json
+{
+  "raw_input": "I need like 8k to cover transport and feeding till end of month, that's about 3 weeks away",
+  "user_trust_band": {
+    "max_amount": 20000,
+    "max_duration": 14
+  }
+}
+```
+
+### Output — what the AI service returns
+```json
+{
+  "extracted_amount": 8000,
+  "extracted_duration_days": 21,
+  "extracted_purpose": "Transport and feeding expenses",
+  "suggested_duration_days": 14,
+  "warnings": [
+    "Requested duration (21 days) exceeds your current band limit of 14 days. Suggestion adjusted to 14 days."
+  ],
+  "market_interest_context": "Similar loans on Yami typically attract 8–15% interest."
+}
+```
+
+### How it works
+The AI uses a language model to extract structured information from free text. It identifies:
+- **Amount** — any figure mentioned, converts shorthand (8k → 8000, 10grand → 10000)
+- **Duration** — time references ("end of month", "next week", "3 weeks", "till Friday")
+- **Purpose** — summarises the reason in clean, neutral language
+
+After extraction, the service validates the extracted values against the user's trust band limits and flags any violations. It also pulls current market interest rate averages from the database to give the borrower a heads-up on what interest rate to expect.
+
+### What the borrower sees
+The form pre-fills with the AI's extracted values. A yellow banner shows any warnings (e.g., duration adjusted). The market interest context shows as a soft hint. Everything is editable — the AI suggestion is never auto-published.
+
+---
+
+## Feature 3 — Negotiation Copilot
+
+### What it does in plain English
+When a borrower and lender are chatting to negotiate loan terms, the Copilot sits as an optional panel on the side of the chat. It reads the current offer on the table and gives each person personalised, real-time advice on whether the deal is good for them, what a fair counter-offer would be, and any red flags they should know about.
+
+Each person sees advice tailored to their side of the deal. The lender sees borrower risk info. The borrower sees rate fairness info. Neither person sees the other's copilot panel.
+
+### Where it appears in the product
+- In the negotiation chat interface, as a collapsible side panel
+- Each user can toggle it on or off independently
+- It updates live as offer terms change in the chat
+
+### Input — what we send to the AI service
+```json
+{
+  "role": "lender",
+  "current_offer": {
+    "principal": 15000,
+    "interest_rate": 0.18,
+    "duration_days": 14,
+    "total_repayment": 17700
+  },
+  "borrower_profile": {
+    "trust_score": 68,
+    "score_trend": "stable",
+    "completed_loans": 3,
+    "on_time_rate": 0.67,
+    "repayment_prediction": 0.74
+  },
+  "lender_profile": {
+    "trust_score": 81,
+    "completed_lendings": 8,
+    "average_disbursement_hours": 4.2
+  },
+  "market_data": {
+    "average_interest_rate_similar_loans": 0.12,
+    "p75_interest_rate": 0.17,
+    "p90_interest_rate": 0.22
+  }
+}
+```
+
+### Output — what the AI service returns
+```json
+{
+  "role": "lender",
+  "summary": "This borrower has completed 3 loans. 2 of 3 were repaid on time. Current score is stable at 68.",
+  "rate_assessment": "fair",
+  "rate_context": "Your proposed rate of 18% is slightly above the platform average of 12% for this loan size, but within normal range.",
+  "suggested_counter_range": {
+    "min": 0.12,
+    "max": 0.18
+  },
+  "flags": [],
+  "recommendation": "This is a moderate-risk loan. The rate is reasonable for the borrower's history. Proceed with standard caution."
+}
+```
+
+### Rate assessment labels
+| Label | Meaning |
+|---|---|
+| `"low"` | Rate is below platform average — good deal for borrower |
+| `"fair"` | Rate is within normal market range |
+| `"high"` | Rate is in the top 25% of similar loans — worth negotiating |
+| `"predatory"` | Rate is in the top 10% — a warning badge shows in the UI |
+
+### Flags the copilot can raise
+- `"first_loan"` — this is the borrower's first loan, limited history
+- `"score_declining"` — borrower's trust score has dropped in recent months
+- `"high_amount_relative_to_band"` — borrower is requesting near their maximum limit
+- `"predatory_rate"` — interest rate is unusually high
+- `"lender_slow_disbursement"` — lender historically takes long to send funds after signing
+
+### Stall detection
+If there are no messages in the chat for 12 hours on an open offer, the AI service flags it. The notification service then sends a nudge to both parties: *"Your negotiation has been quiet for a while — pick up where you left off."*
+
+---
+
+## Feature 4 — AI Credit Report
+
+### What it does in plain English
+A student can request a full financial reliability report on themselves at any time. The report analyses their entire transaction history on Yami and produces a plain-language summary of how reliable they are as a borrower and lender. It can also be shared via a link with anyone outside the platform — a potential lender, a landlord, an employer — without that person needing a Yami account.
+
+### Where it appears in the product
+- On the student's private dashboard, as an on-demand button
+- Auto-generated once a month and stored (previous reports are accessible)
+- Shareable via a 7-day expiry link
+
+### Input — what we send to the AI service
+```json
+{
+  "user_id": "abc123",
+  "trust_score": 79,
+  "score_history": [50, 55, 63, 70, 74, 79],
+  "total_loans_as_borrower": 6,
+  "total_loans_as_lender": 4,
+  "repayment_outcomes": ["on_time", "on_time", "late_2d", "on_time", "on_time", "on_time"],
+  "average_days_early_or_late": -1.2,
+  "total_volume_borrowed_naira": 72000,
+  "total_volume_lent_naira": 45000,
+  "reviews_received": [5, 4, 5, 5, 3, 5, 4, 5, 4, 5],
+  "disputes_filed_against": 0,
+  "disputes_filed_by": 1,
+  "account_age_days": 180
+}
+```
+
+### Output — what the AI service returns
+```json
+{
+  "generated_at": "2025-03-24T10:00:00Z",
+  "risk_classification": "Low Risk",
+  "trust_score_snapshot": 79,
+  "score_trajectory": "steadily_rising",
+  "sections": {
+    "repayment_consistency": {
+      "summary": "Repaid 5 of 6 loans on time. One loan was 2 days late. No defaults on record.",
+      "on_time_rate": 0.833,
+      "average_days_early_late": -1.2
+    },
+    "loan_activity": {
+      "summary": "Completed 6 loans as a borrower and 4 as a lender. Total volume of ₦117,000 transacted.",
+      "total_completed": 10,
+      "total_volume_naira": 117000
+    },
+    "behavioral_trends": {
+      "summary": "Trust score has risen consistently from 50 to 79 over 6 months, reflecting improving financial reliability.",
+      "direction": "positive"
+    },
+    "peer_feedback": {
+      "summary": "Average peer rating of 4.5 out of 5 across 10 transactions.",
+      "average_rating": 4.5,
+      "total_reviews": 10
+    }
+  },
+  "lending_recommendation": "Suitable for loans up to ₦50,000. Medium-to-long durations acceptable based on repayment history.",
+  "report_id": "rpt_xyz789"
+}
+```
+
+### What the shared link shows
+When someone opens the shared link (no Yami account needed), they see a clean read-only page with:
+- The risk classification badge
+- The trust score at time of report generation
+- The four section summaries in plain language
+- The lending recommendation
+- A "View on Yami" CTA to sign up
+
+The link expires after 7 days. After expiry, the page shows a message saying the report is no longer available but the student can generate a new one.
+
+---
+
+## Feature 5 — Fraud Detection Engine
+
+### What it does in plain English
+This feature runs silently in the background. It continuously watches for patterns that suggest someone is trying to abuse the platform — fake accounts, payment fraud, gaming the trust score, or collusion between two users. When it spots something suspicious, it adds the account to an admin review queue. It never bans anyone automatically — a human admin always makes the final call.
+
+### Where it appears in the product
+- Nowhere visible to students — it runs entirely in the background
+- Results appear in the Admin Dashboard under the "Fraud Queue"
+
+### How it works — the patterns it watches for
+
+**Pattern 1: New account requesting maximum immediately**
+- Trigger: User signs up and within 48 hours posts a borrow request at or near their band limit
+- Why it matters: Legitimate new users typically start with smaller amounts. This pattern is common in fake account fraud.
+- Flag severity: Medium
+
+**Pattern 2: Same device, multiple accounts**
+- Trigger: Two or more accounts created from the same device fingerprint
+- Why it matters: One person running multiple accounts to game the system or commit fraud
+- Flag severity: High
+
+**Pattern 3: Transaction reference reused**
+- Trigger: The same bank transaction reference number appears on more than one payment confirmation
+- Why it matters: This is direct payment fraud — one real transfer being used to claim multiple loans settled
+- Flag severity: High
+
+**Pattern 4: Borrower and lender created same day, same device**
+- Trigger: Two accounts created on the same device within the same hour, and those accounts then transact with each other
+- Why it matters: Classic collusion pattern — fake lender and fake borrower to generate fake repayment history and boost trust scores
+- Flag severity: High
+
+**Pattern 5: Rapid request cycling**
+- Trigger: User creates and cancels more than 3 borrow requests within 7 days without completing any loans
+- Why it matters: Could indicate price shopping, testing the platform's limits, or a precursor to offer-then-disappear fraud
+- Flag severity: Low
+
+**Pattern 6: Contact details changed near due date**
+- Trigger: User changes their phone number or email within 48 hours of a loan repayment due date
+- Why it matters: Common pre-default behavior — changing details to become harder to reach
+- Flag severity: Medium
+
+**Pattern 7: IP address associated with suspended account**
+- Trigger: A new signup or active session comes from an IP address previously linked to a suspended account
+- Why it matters: Banned user trying to return under a new identity
+- Flag severity: Medium
+
+**Pattern 8: Multiple failed payment confirmation attempts**
+- Trigger: The same payment step (disburse or repay) has had 3+ failed confirmation attempts
+- Why it matters: Could indicate payment evidence being fabricated and repeatedly rejected
+- Flag severity: Medium
+
+### Input — what triggers a scan
+The fraud engine runs in two modes:
+
+**Event-triggered** (runs immediately when something happens):
+- New account created
+- Borrow request posted
+- Payment reference submitted
+- Contact details changed
+
+**Scheduled scan** (runs every 6 hours via the fraud worker):
+- Full sweep for IP overlap
+- Reference reuse check across all recent confirmations
+- Rapid cycling check on recent accounts
+
+### Output — what gets added to the fraud queue
+```json
+{
+  "flagged_user_id": "user_abc123",
+  "flag_type": "same_device_multiple_accounts",
+  "severity": "high",
+  "details": "Account shares device fingerprint with user_xyz456, created 14 minutes apart.",
+  "related_entity_ids": ["user_xyz456"],
+  "triggered_at": "2025-03-24T11:32:00Z",
+  "status": "pending_review"
+}
+```
+
+### What admin sees
+In the Fraud Queue, each flag shows:
+- Flag type and severity
+- The account(s) involved
+- The details that triggered it
+- A timestamp
+- Action buttons: Dismiss (with reason) / Issue Warning / Suspend Account
+
+Dismissed flags are logged with the admin's reason. Nothing is silently deleted.
+
+---
+
+## Data Flow Summary
+
+Here is how the Node backend and AI microservice talk to each other across all five features:
+
+```
+REPAYMENT PREDICTION
+Node: GET /ai/predict-repayment?userId=xxx
+AI:   Returns probability score + confidence
+
+AI LOAN BUILDER
+Node: POST /ai/build-loan { raw_input, user_band }
+AI:   Returns structured loan fields + warnings
+
+NEGOTIATION COPILOT
+Node: POST /ai/copilot { role, offer, profiles, market_data }
+AI:   Returns advice, rate assessment, flags
+
+AI CREDIT REPORT
+Node: POST /ai/credit-report { user_id, full_history }
+AI:   Returns full report JSON
+
+FRAUD DETECTION (event-triggered)
+Node: POST /ai/fraud-check { event_type, user_id, payload }
+AI:   Returns flag or { flagged: false }
+
+FRAUD DETECTION (scheduled)
+Worker: POST /ai/fraud-scan/full
+AI:     Returns array of new flags to insert
+```
+
+---
+
+## What the AI Service Does NOT Do
+
+To be clear about boundaries:
+
+- It does **not** access the database directly — all data is passed to it by the Node backend
+- It does **not** make decisions — it returns scores, summaries, and flags. Humans and platform rules make the actual decisions
+- It does **not** auto-ban users, auto-reject loans, or auto-approve anything
+- It does **not** store any user data — it is stateless. Every request is self-contained.
+- It does **not** handle authentication — that is the Node backend's responsibility
+
+---
+
+## Tech Stack for the AI Service
+
+| Component | Choice | Reason |
+|---|---|---|
+| Language | Python 3.11+ | Best ML/NLP library ecosystem |
+| Framework | FastAPI | Fast, async, auto-generates API docs |
+| Prediction model | Scikit-learn (Logistic Regression / XGBoost) | Lightweight, interpretable, no GPU needed |
+| NLP (Loan Builder) | spaCy + regex pipeline | Fast entity extraction without heavy LLM overhead |
+| LLM calls (Copilot + Report) | OpenAI API / Claude API | For natural language generation tasks |
+| Serving | Uvicorn | Production ASGI server for FastAPI |
+| Communication with Node | REST over HTTP (internal network only) | Simple, debuggable, no extra infrastructure |
+
+---
+
+## Folder Structure for the AI Service
+
+```
+yami-ai/
+│
+├── app/
+│   ├── main.py                  # FastAPI app entry point
+│   ├── routers/
+│   │   ├── prediction.py        # /predict-repayment
+│   │   ├── loan_builder.py      # /build-loan
+│   │   ├── copilot.py           # /copilot
+│   │   ├── credit_report.py     # /credit-report
+│   │   └── fraud.py             # /fraud-check, /fraud-scan/full
+│   ├── models/
+│   │   ├── repayment_model.py   # Prediction logic
+│   │   ├── loan_parser.py       # NLP extraction logic
+│   │   ├── copilot_engine.py    # Advice generation logic
+│   │   ├── report_generator.py  # Credit report assembly
+│   │   └── fraud_engine.py      # Pattern detection logic
+│   ├── schemas/
+│   │   ├── prediction.py        # Pydantic request/response schemas
+│   │   ├── loan_builder.py
+│   │   ├── copilot.py
+│   │   ├── credit_report.py
+│   │   └── fraud.py
+│   └── utils/
+│       ├── market_data.py       # Pulls market averages from Node API
+│       └── text_helpers.py      # Shared NLP utilities
+│
+├── trained_models/              # Serialised .pkl model files
+│   └── repayment_v1.pkl
+│
+├── requirements.txt
+├── Dockerfile
+└── README.md
+```
+
+---
+
+## Summary for the Team
+
+If you take nothing else from this document, take these five points:
+
+1. **The AI service is a separate app.** It runs on its own port, has its own codebase, and can be worked on independently from the Node backend.
+
+2. **The Node backend is always in charge.** It decides when to call the AI service, passes it the data it needs, and decides what to do with the result. The AI service just computes and returns.
+
+3. **No AI feature makes automatic decisions.** Every AI output is advisory — a score, a suggestion, a flag. The platform rules and human admins make the real decisions.
+
+4. **Start with rules, evolve to ML.** The repayment prediction model starts as a weighted scoring formula (no training data needed). Once we have 500+ completed loans we retrain it on real outcomes. The infrastructure is the same either way.
+
+5. **Fraud detection is the silent guardian.** Students never see it. Admins always review before acting. Nothing is automatic.
